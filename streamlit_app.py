@@ -1,77 +1,84 @@
 import streamlit as st
 import requests
-from msal import PublicClientApplication
 from datetime import datetime, timedelta
 
-# Microsoft App Credentials
-CLIENT_ID = "da17e4ea-e5ad-4a98-9f94-63ef5312009e"
+# ========== CONFIG ==========
 TENANT_ID = "91f2f599-24f7-4b73-bdcf-d30f018c1002"
-AUTHORITY = f"https://login.microsoftonline.com/{TENANT_ID}"
-SCOPES = ["User.Read", "Calendars.Read", "Places.Read.All"]
-REDIRECT_URI = "http://localhost:8501"
+CLIENT_ID = "da17e4ea-e5ad-4a98-9f94-63ef5312009e"
+CLIENT_SECRET = "7d6c94a1-69ff-4d02-8657-b79e9bbf75c9"
 
-st.title("🏢 Outlook Room Availability Viewer")
+AUTH_URL = f"https://login.microsoftonline.com/{TENANT_ID}/oauth2/v2.0/token"
+GRAPH_URL = "https://graph.microsoft.com/v1.0"
 
-app = PublicClientApplication(CLIENT_ID, authority=AUTHORITY)
+# ========== FUNCTIONS ==========
 
-# Step 1: Sign in
-if "token" not in st.session_state:
-    auth_url = app.get_authorization_request_url(SCOPES, redirect_uri=REDIRECT_URI)
-    st.markdown(f"[Click here to sign in with Microsoft]({auth_url})")
-else:
-    st.success("✅ Logged in")
+@st.cache_data(ttl=3500)
+def get_access_token():
+    data = {
+        "grant_type": "client_credentials",
+        "client_id": CLIENT_ID,
+        "client_secret": CLIENT_SECRET,
+        "scope": "https://graph.microsoft.com/.default"
+    }
+    response = requests.post(AUTH_URL, data=data)
+    response.raise_for_status()
+    return response.json()["access_token"]
 
-# Step 2: Handle Redirect
-query_params = st.experimental_get_query_params()
-if "code" in query_params and "token" not in st.session_state:
-    code = query_params["code"][0]
-    token_result = app.acquire_token_by_authorization_code(code, SCOPES, redirect_uri=REDIRECT_URI)
-    if "access_token" in token_result:
-        st.session_state.token = token_result["access_token"]
-        st.experimental_rerun()
+def get_rooms(token):
+    headers = {"Authorization": f"Bearer {token}"}
+    res = requests.get(f"{GRAPH_URL}/places/microsoft.graph.room", headers=headers)
+    res.raise_for_status()
+    return res.json().get("value", [])
 
-# Step 3: Fetch Room List
-if "token" in st.session_state:
-    headers = {"Authorization": f"Bearer {st.session_state.token}"}
+def get_room_availability(token, room_email):
+    headers = {"Authorization": f"Bearer {token}", "Content-Type": "application/json"}
 
-    st.subheader("📋 Available Rooms")
+    start_time = datetime.utcnow()
+    end_time = start_time + timedelta(hours=2)
 
-    # Get all rooms
-    rooms_url = "https://graph.microsoft.com/v1.0/places/microsoft.graph.room"
-    response = requests.get(rooms_url, headers=headers)
-    if response.status_code == 200:
-        rooms = response.json().get("value", [])
-        room_names = [r["displayName"] for r in rooms]
-        selected_room = st.selectbox("Select a Room", room_names)
+    payload = {
+        "schedules": [room_email],
+        "startTime": {
+            "dateTime": start_time.strftime("%Y-%m-%dT%H:%M:%S"),
+            "timeZone": "UTC"
+        },
+        "endTime": {
+            "dateTime": end_time.strftime("%Y-%m-%dT%H:%M:%S"),
+            "timeZone": "UTC"
+        },
+        "availabilityViewInterval": 30
+    }
 
-        if selected_room:
-            # Step 4: Check availability for next 2 hours
-            start_time = datetime.utcnow()
-            end_time = start_time + timedelta(hours=2)
+    res = requests.post(f"{GRAPH_URL}/me/calendar/getSchedule", headers=headers, json=payload)
+    res.raise_for_status()
+    return res.json()["value"][0]["availabilityView"]
 
-            schedule_body = {
-                "schedules": [selected_room],
-                "startTime": {
-                    "dateTime": start_time.strftime("%Y-%m-%dT%H:%M:%S"),
-                    "timeZone": "UTC"
-                },
-                "endTime": {
-                    "dateTime": end_time.strftime("%Y-%m-%dT%H:%M:%S"),
-                    "timeZone": "UTC"
-                },
-                "availabilityViewInterval": 30
-            }
+# ========== STREAMLIT UI ==========
 
-            schedule_url = "https://graph.microsoft.com/v1.0/me/calendar/getSchedule"
-            sched_response = requests.post(schedule_url, headers={**headers, "Content-Type": "application/json"}, json=schedule_body)
+st.title("🏢 Outlook Room Availability (App-Only Demo)")
 
-            if sched_response.status_code == 200:
-                availability = sched_response.json()["value"][0]["availabilityView"]
-                if "0" * len(availability) == availability:
-                    st.success("✅ Room is fully available for the next 2 hours!")
-                else:
-                    st.warning("⚠️ Room is partially or fully booked.")
-            else:
-                st.error("Error checking availability: " + sched_response.text)
-    else:
-        st.error("Could not fetch rooms: " + response.text)
+try:
+    token = get_access_token()
+except Exception as e:
+    st.error(f"❌ Failed to get access token: {e}")
+    st.stop()
+
+rooms = get_rooms(token)
+if not rooms:
+    st.warning("No rooms found. Check API permissions or directory setup.")
+    st.stop()
+
+room_names = [f"{r['displayName']} ({r['emailAddress']})" for r in rooms]
+selected = st.selectbox("Select a meeting room:", room_names)
+
+if selected:
+    selected_room = next(r for r in rooms if r["displayName"] in selected)
+    room_email = selected_room["emailAddress"]
+
+    if st.button("🔍 Check Availability"):
+        availability = get_room_availability(token, room_email)
+
+        if "0" * len(availability) == availability:
+            st.success("✅ This room is free for the next 2 hours!")
+        else:
+            st.warning(f"⚠️ Room is partially or fully booked (Availability view: {availability})")
